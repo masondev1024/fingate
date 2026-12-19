@@ -6,10 +6,12 @@
 
 import datetime as dt
 
+import duckdb
 import pytest
 
 from fingate.contracts.schema import Observation
-from fingate.warehouse.store import Warehouse
+from fingate.warehouse.store import Warehouse, open_for_writing
+from tests.support import reader_in_another_process
 
 NOW = dt.datetime(2026, 9, 7, 9, 0, tzinfo=dt.UTC)
 
@@ -208,3 +210,79 @@ def test_can_be_used_as_a_context_manager(tmp_path):
     with Warehouse(path) as warehouse:
         warehouse.load_observations([_obs(3)], loaded_at=NOW)
     assert Warehouse(path).count("bronze_rate_observation") == 1
+
+
+# --- 읽기 전용 ---
+
+
+def test_read_only_connection_reads_what_was_loaded(tmp_path):
+    path = tmp_path / "fingate.duckdb"
+    with Warehouse(path) as warehouse:
+        warehouse.load_observations([_obs(3), _obs(4)], loaded_at=NOW)
+
+    with Warehouse(path, read_only=True) as reader:
+        rows = reader.freshness(as_of=dt.date(2026, 9, 7))
+    assert rows[0]["series_id"] == "base_rate_daily"
+    assert rows[0]["latest_period"] == dt.date(2026, 9, 4)
+    assert rows[0]["age_days"] == 3
+
+
+def test_read_only_connection_refuses_to_write(tmp_path):
+    path = tmp_path / "fingate.duckdb"
+    Warehouse(path).close()
+    with Warehouse(path, read_only=True) as reader:
+        with pytest.raises(duckdb.Error):
+            reader.load_observations([_obs(3)], loaded_at=NOW)
+
+
+def test_read_only_connection_does_not_run_schema_ddl(tmp_path):
+    """읽기 전용에서 DDL 을 돌리면 여는 것부터 실패한다. 그리고 감시는 창고를 고치면 안 된다."""
+    path = tmp_path / "foreign.duckdb"
+    duckdb.connect(str(path)).close()
+
+    with Warehouse(path, read_only=True) as reader:
+        tables = reader.query("SELECT table_name FROM information_schema.tables")
+    assert tables == []
+
+
+def test_read_only_connection_never_creates_a_missing_file(tmp_path):
+    """DuckDB 는 없는 경로를 조용히 만든다(T-12). 읽기 전용은 만들지 않고 실패해야 한다."""
+    path = tmp_path / "missing.duckdb"
+    with pytest.raises(duckdb.Error):
+        Warehouse(path, read_only=True)
+    assert not path.exists()
+
+
+# --- 읽는 쪽이 쥐고 있을 때 쓰기용으로 열기 ---
+
+
+def test_opening_for_writing_gives_up_after_a_bounded_number_of_tries(tmp_path):
+    """잠깐 쥔 것은 기다리지만, 계속 쥐고 있으면 전처럼 실패한다. 끝없이 기다리지 않는다."""
+    path = tmp_path / "fingate.duckdb"
+    Warehouse(path).close()
+    pauses: list[float] = []
+
+    with reader_in_another_process(path, seconds=30):
+        with pytest.raises(duckdb.IOException):
+            open_for_writing(path, attempts=3, pause_seconds=0.01, sleep=pauses.append)
+
+    assert pauses == [0.01, 0.01]
+
+
+def test_opening_for_writing_does_not_wait_on_a_file_that_is_not_a_warehouse(tmp_path):
+    """기다려서 풀리는 것은 잠금뿐이다. 깨진 파일은 기다려도 깨진 파일이다."""
+    path = tmp_path / "fingate.duckdb"
+    path.write_bytes(b"not a warehouse" * 64)
+    pauses: list[float] = []
+
+    with pytest.raises(duckdb.IOException):
+        open_for_writing(path, sleep=pauses.append)
+
+    assert pauses == []
+
+
+def test_opening_for_writing_creates_a_missing_warehouse_like_a_plain_open(tmp_path):
+    path = tmp_path / "fingate.duckdb"
+    with open_for_writing(path) as warehouse:
+        warehouse.load_observations([_obs(3)], loaded_at=NOW)
+    assert Warehouse(path, read_only=True).count("bronze_rate_observation") == 1
