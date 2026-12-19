@@ -1,5 +1,9 @@
 # 승인 보조 — 차단된 건에 대한 근거 조립
 
+> 덧붙임(2026-12-19): 이 문서는 2026-09-08 01시 기준 설계다. 같은 날 여섯 번째
+> probe(`anchor_spread`)와, 동행과 앵커가 갈리면 `INSUFFICIENT_EVIDENCE` 를 내는 규칙이
+> 추가됐다. 경위는 [엔지니어링 기록](../engineering-log.md) D-11에 있다.
+
 ## 1. 해결하려는 문제
 
 게이트는 이미 동작한다. 문제는 그 다음이다. 지금 승인자가 보는 것은 이게 전부다.
@@ -53,7 +57,7 @@ Anthropic commerce-agent 청사진의 구조를 그대로 따른다. 에이전�
 | call_rate_daily | ktb_3y_daily | 899 | 0.001 | 0.519 |
 | call_rate_daily | ktb_10y_daily | 899 | −0.014 | 0.517 |
 | bank_loan_*_monthly | base_rate_daily | 42 | **nan** | 0.000 |
-| bank_loan_*_monthly | ktb·call_daily | 20 | 0.09–0.26 | 0.41–0.72 |
+| bank_loan_*_monthly | ktb·call_daily | 20 | −0.14–0.26 | 0.41–0.72 |
 
 측정에서 나온 세 가지 결론:
 
