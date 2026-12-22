@@ -6,9 +6,15 @@
 
 매핑되지 않은 계정과 파싱 불가 금액은 버리지 않고 별도 테이블에 남긴다.
 조용히 버리면 나중에 그 회사 지표가 왜 비었는지 추적할 수 없다.
+
+다만 그 테이블의 기본키에 재무제표 기준과 사유가 없다. 같은 계정명이 다른 기준에도
+있으면 `OTHER_BASIS` 기록이 `UNMAPPED_ACCOUNT` 기록을 덮어쓴다(실측 495건 중 465건).
+미매핑 계정을 사유만으로 세면 실제보다 적게 나온다.
 """
 
 import datetime as dt
+import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -184,9 +190,24 @@ class LoadResult:
     unmapped: list[str] = field(default_factory=list)
 
 
+# 읽는 쪽(감시)이 창고를 쥐는 시간은 2026-12-19 실측으로 8ms 안팎이다. 0.1초 간격으로
+# 50번이면 5초까지 기다린다. 잠깐 읽는 쪽은 넉넉히 비켜 주고, 다른 실행이 돌고 있을
+# 때에는 오래 매달리지 않고 전처럼 실패한다.
+LOCK_RETRY_ATTEMPTS = 50
+LOCK_RETRY_PAUSE_SECONDS = 0.1
+
+
 class Warehouse:
-    def __init__(self, path: Path | str = ":memory:") -> None:
-        self._connection = duckdb.connect(str(path))
+    def __init__(self, path: Path | str = ":memory:", *, read_only: bool = False) -> None:
+        """창고를 연다.
+
+        `read_only` 는 판정만 하는 쪽(감시)이 쓴다. 읽기 전용에서는 DDL 을 돌리지
+        않는다. DuckDB 가 읽기 전용 연결의 CREATE 를 거부하기도 하고, 읽는 쪽이
+        창고를 고치면 안 되기도 한다. 없는 파일은 만들지 않고 실패한다(T-12).
+        """
+        self._connection = duckdb.connect(str(path), read_only=read_only)
+        if read_only:
+            return
         for statement in SCHEMA_DDL:
             self._connection.execute(statement)
 
@@ -368,3 +389,35 @@ class Warehouse:
         return self.query(
             "SELECT * FROM serving_insurer_rate_context ORDER BY corp_name, year, quarter"
         )
+
+
+def _is_lock_conflict(error: duckdb.IOException) -> bool:
+    # DuckDB 는 잠금 충돌에 따로 타입을 주지 않는다. 깨진 파일도 같은 IOException 이라
+    # 메시지로 가를 수밖에 없다. 메시지는 읽기만 하고 어디에도 옮기지 않는다.
+    return "lock" in str(error).lower()
+
+
+def open_for_writing(
+    path: Path | str,
+    *,
+    attempts: int = LOCK_RETRY_ATTEMPTS,
+    pause_seconds: float = LOCK_RETRY_PAUSE_SECONDS,
+    sleep: Callable[[float], None] = time.sleep,
+) -> Warehouse:
+    """창고를 쓰기용으로 연다. 다른 프로세스가 쥐고 있으면 잠깐 기다렸다가 다시 연다.
+
+    DuckDB 는 읽기 전용 연결이 하나라도 있으면 쓰기 연결을 그 자리에서 거부한다.
+    감시가 신선도를 읽는 순간에 실행이 시작되면, 기다리지 않는 실행은 그날 아무것도
+    적재하지 못하고 죽는다. 감시가 장애를 만드는 셈이다.
+
+    기다리는 것은 잠금 충돌뿐이고 횟수에 끝이 있다. 깨진 파일은 기다려도 열리지 않고,
+    다른 실행이 돌고 있다면 끝까지 기다리는 것보다 실패로 드러나는 편이 낫다.
+    """
+    for remaining in range(attempts - 1, -1, -1):
+        try:
+            return Warehouse(path)
+        except duckdb.IOException as error:
+            if remaining == 0 or not _is_lock_conflict(error):
+                raise
+            sleep(pause_seconds)
+    raise ValueError("attempts must be at least 1")

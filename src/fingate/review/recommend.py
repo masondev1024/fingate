@@ -42,11 +42,12 @@ def recommend(evidence: list[Evidence]) -> Recommended:
     """우선순위대로 적용한다. 순서가 규칙의 전부다.
 
     1. 원본 불일치 -> REJECT. 자기 결함은 승인하지 않는다. 다른 근거를 덮어쓴다.
-    2. 연동 계열 미동행 -> REJECT_LIKELY
-    3. 연동 계열 동행 -> APPROVE_LIKELY
-    4. 그 외 -> INSUFFICIENT_EVIDENCE
+    2. 동행과 앵커가 갈린다 -> INSUFFICIENT_EVIDENCE. 한쪽을 임의로 고르지 않는다.
+    3. 동행 또는 앵커가 결함을 가리킨다 -> REJECT_LIKELY
+    4. 동행 또는 앵커가 실제 변동을 가리킨다 -> APPROVE_LIKELY
+    5. 그 외 -> INSUFFICIENT_EVIDENCE
 
-    1이 2·3보다 위에 있는 것이 핵심이다. 뒤집히면 peer가 강하게 동행하는
+    1이 나머지보다 위에 있는 것이 핵심이다. 뒤집히면 peer가 강하게 동행하는
     상황에서 우리 파이프라인이 만들어낸 값이 통과한다.
     """
     # 소스마다 원본 대조 probe 이름이 다르다. 둘 중 무엇이든 원본 불일치면
